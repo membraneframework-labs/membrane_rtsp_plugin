@@ -86,9 +86,38 @@ defmodule Membrane.RTSP.Source.ConnectionManager do
 
         keep_alive(%{state | keep_alive_method: :options})
 
+      {:error, _reason} = failed when state.on_connection_closed == :send_eos ->
+        Membrane.Logger.warning(
+          "#{describe_failure(keep_alive_request(method), failed)}, ending the stream"
+        )
+
+        close_connection(state)
+
       other ->
         raise "RTSP keep-alive failed: #{describe_failure(keep_alive_request(method), other)}"
     end
+  end
+
+  @spec close_connection(State.t()) :: State.t()
+  defp close_connection(%{transport: :tcp} = state) do
+    {:tcp, socket} = List.first(state.tracks).transport
+
+    # The TCP source ends the stream when it receives :tcp_closed. A shutdown from this
+    # process makes the socket send it, :gen_tcp.close/1 would not.
+    case :gen_tcp.shutdown(socket, :read_write) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Membrane.Logger.warning("Could not shut the connection down: #{inspect(reason)}")
+    end
+
+    state
+  end
+
+  defp close_connection(%{transport: {:udp, _min_port, _max_port}} = state) do
+    RTSP.close(state.rtsp_session)
+    state
   end
 
   defp keep_alive_request(:get_parameter), do: "GET_PARAMETER"

@@ -91,7 +91,8 @@ defmodule Membrane.RTSP.Source do
                 spec: :raise_error | :send_eos,
                 default: :raise_error,
                 description: """
-                Defines the element's behavior if the TCP connection is closed by the RTSP server:
+                Defines the element's behavior if the TCP connection is closed by the RTSP server
+                or a keep-alive request gets no usable response:
                 - `:raise_error` - Raise an error.
                 - `:send_eos` - Send an `:end_of_stream` to the output pad.
                 """

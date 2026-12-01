@@ -937,6 +937,98 @@ defmodule Membrane.RTSP.CameraQuirksTest do
       refute_receive {:DOWN, ^monitor, :process, ^pipeline, _reason}, 1_000
     end
 
+    defp no_reply(), do: %{"GET_PARAMETER" => fn _request -> "" end}
+
+    @impatient [
+      keep_alive_interval: Membrane.Time.milliseconds(50),
+      timeout: Membrane.Time.seconds(1)
+    ]
+
+    test "that gets no reply ends an interleaved stream" do
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          script = MockCamera.script(@video_sdp, h264_media(96), no_reply())
+          {_camera, pipeline} = start_playing(script, @impatient)
+          monitor = Process.monitor(pipeline)
+
+          assert_end_of_stream(pipeline, {:sink, "trackID=0"}, :input, 5_000)
+          refute_receive {:DOWN, ^monitor, :process, ^pipeline, _reason}, 500
+        end)
+
+      assert log =~ "GET_PARAMETER failed with :timeout, ending the stream"
+    end
+
+    test "that gets no reply ends a stream received over UDP" do
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          script = MockCamera.script(@video_sdp, [], no_reply())
+
+          options = [
+            transport: {:udp, 22_100, 22_120},
+            keep_alive_interval: Membrane.Time.milliseconds(500),
+            timeout: Membrane.Time.seconds(1)
+          ]
+
+          packets = MockCamera.h264_rtp_packets(@h264, payload_type: 96, max_payload_size: 1400)
+          {:ok, socket} = :gen_udp.open(0)
+          {_camera, pipeline} = start_playing(script, options)
+          monitor = Process.monitor(pipeline)
+
+          assert_received {:mock_camera, :request, "SETUP",
+                           %{headers: %{"transport" => transport}}}
+
+          [_match, rtp_port] = Regex.run(~r/client_port=(\d+)-/, transport)
+
+          Enum.each(packets, fn packet ->
+            :ok = :gen_udp.send(socket, ~c"localhost", String.to_integer(rtp_port), packet)
+          end)
+
+          :gen_udp.close(socket)
+          assert_sink_buffer(pipeline, {:sink, "trackID=0"}, %Membrane.Buffer{}, 5_000)
+          assert_end_of_stream(pipeline, {:sink, "trackID=0"}, :input, 5_000)
+          refute_receive {:DOWN, ^monitor, :process, ^pipeline, _reason}, 500
+        end)
+
+      assert log =~ "GET_PARAMETER failed with :timeout, ending the stream"
+    end
+
+    test "that the server answers by closing the connection ends the stream" do
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          close = %{"GET_PARAMETER" => fn _request -> :close end}
+          script = MockCamera.script(@video_sdp, h264_media(96), close)
+          {_camera, pipeline} = start_playing(script, @impatient)
+          monitor = Process.monitor(pipeline)
+
+          assert_end_of_stream(pipeline, {:sink, "trackID=0"}, :input, 5_000)
+          refute_receive {:DOWN, ^monitor, :process, ^pipeline, _reason}, 1_500
+        end)
+
+      assert log =~ "GET_PARAMETER failed with :timeout, ending the stream"
+    end
+
+    test "that gets no reply stops a source that raises when the connection is closed" do
+      {_camera, port} = start_camera(MockCamera.script(@video_sdp, [], no_reply()))
+      options = [on_connection_closed: :raise_error] ++ @impatient
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        {:ok, _supervisor, pipeline} =
+          Membrane.Testing.Pipeline.start(
+            module: CameraPipeline,
+            custom_args: %{port: port, source_options: options}
+          )
+
+        monitor = Process.monitor(pipeline)
+
+        assert_receive {:DOWN, ^monitor, :process, ^pipeline,
+                        {:membrane_child_crash, :source,
+                         {%RuntimeError{message: message}, _stack}}},
+                       5_000
+
+        assert message == "RTSP keep-alive failed: GET_PARAMETER failed with :timeout"
+      end)
+    end
+
     test "that the server refuses for another reason stops the source" do
       gone = fn _request -> MockCamera.response("RTSP/1.0 454 Session Not Found") end
 
