@@ -188,37 +188,79 @@ defmodule Membrane.RTSP.Source.ConnectionManager do
   @spec setup_rtsp_connection(State.t()) :: connection_establishment_phase_return()
   defp setup_rtsp_connection(%{transport: :tcp} = state) do
     case setup_rtsp_connection_with_tcp(state.rtsp_session, state.tracks) do
-      {:ok, tracks} -> {:ok, %{state | tracks: tracks}}
+      {:ok, tracks, responses} -> {:ok, tracks_set_up(state, tracks, responses)}
       {:error, reason} -> {:error, reason, state}
     end
   end
 
   defp setup_rtsp_connection(%{transport: {:udp, min_port, max_port}} = state) do
     case setup_rtsp_connection_with_udp(state.rtsp_session, min_port, max_port, state.tracks) do
-      {:ok, tracks} -> {:ok, %{state | tracks: tracks}}
+      {:ok, tracks, responses} -> {:ok, tracks_set_up(state, tracks, responses)}
       {:error, reason} -> {:error, reason, state}
     end
   end
 
+  @spec tracks_set_up(State.t(), [track()], [RTSP.Response.t()]) :: State.t()
+  defp tracks_set_up(state, tracks, responses) do
+    state =
+      responses
+      |> Enum.reverse()
+      |> Enum.reduce(%{state | tracks: tracks}, fn response, state ->
+        store_session_timeout(state, response)
+      end)
+
+    if keep_alive_interval(state) < state.keep_alive_interval do
+      Membrane.Logger.debug(
+        "Sessions are taken to time out after #{state.session_timeout} s, keep-alive " <>
+          "requests will be sent every #{Membrane.Time.pretty_duration(keep_alive_interval(state))}"
+      )
+    end
+
+    state
+  end
+
   @spec start_keep_alive_timer(State.t()) :: reference()
-  defp start_keep_alive_timer(%{keep_alive_interval: interval}) do
-    Process.send_after(self(), :keep_alive, interval |> Membrane.Time.as_milliseconds(:round))
+  defp start_keep_alive_timer(state) do
+    interval = state |> keep_alive_interval() |> Membrane.Time.as_milliseconds(:round)
+    Process.send_after(self(), :keep_alive, interval)
+  end
+
+  # The server may close a session idle for its timeout (RFC 2326, section 12.37),
+  # so the interval is at most half of that timeout.
+  @spec keep_alive_interval(State.t()) :: Membrane.Time.t()
+  defp keep_alive_interval(%{session_timeout: timeout, keep_alive_interval: interval}),
+    do: min(interval, div(Membrane.Time.seconds(timeout), 2))
+
+  @spec store_session_timeout(State.t(), RTSP.Response.t()) :: State.t()
+  defp store_session_timeout(state, response) do
+    case RTSP.Response.parse_session_header(response) do
+      {:ok, %{timeout: timeout}} when is_integer(timeout) ->
+        %{state | session_timeout: timeout}
+
+      {:ok, %{timeout: nil}} ->
+        state
+
+      {:error, :no_such_header} ->
+        state
+    end
   end
 
   @spec setup_rtsp_connection_with_tcp(RTSP.t(), [track()]) ::
-          {:ok, tracks :: [track()]} | {:error, reason :: term()}
+          {:ok, tracks :: [track()], responses :: [RTSP.Response.t()]}
+          | {:error, reason :: term()}
   defp setup_rtsp_connection_with_tcp(rtsp_session, tracks) do
     socket = RTSP.get_socket(rtsp_session)
 
     tracks
     |> Enum.with_index()
-    |> Enum.reduce_while({:ok, []}, fn {track, idx}, {:ok, set_up_tracks} ->
+    |> Enum.reduce_while({:ok, [], []}, fn {track, idx}, {:ok, set_up_tracks, responses} ->
       transport_header =
         [{"Transport", "RTP/AVP/TCP;unicast;interleaved=#{idx * 2}-#{idx * 2 + 1}"}]
 
       case RTSP.setup(rtsp_session, track.control_path, transport_header) do
-        {:ok, %RTSP.Response{status: status}} when status in 200..299 ->
-          {:cont, {:ok, [%{track | transport: {:tcp, socket}} | set_up_tracks]}}
+        {:ok, %RTSP.Response{status: status} = response} when status in 200..299 ->
+          track = %{track | transport: {:tcp, socket}}
+          {:cont, {:ok, [track | set_up_tracks], [response | responses]}}
 
         error ->
           Membrane.Logger.debug(
@@ -238,34 +280,52 @@ defmodule Membrane.RTSP.Source.ConnectionManager do
           :inet.port_number(),
           :inet.port_number(),
           [track()],
-          [track()]
-        ) :: {:ok, tracks :: [track()]} | {:error, reason :: term()}
+          [track()],
+          [RTSP.Response.t()]
+        ) ::
+          {:ok, tracks :: [track()], responses :: [RTSP.Response.t()]}
+          | {:error, reason :: term()}
   defp setup_rtsp_connection_with_udp(
          rtsp_session,
          port,
          max_port,
          tracks,
-         set_up_tracks \\ []
+         set_up_tracks \\ [],
+         responses \\ []
        )
 
-  defp setup_rtsp_connection_with_udp(_rtsp_session, _port, _max_port, [], set_up_tracks) do
-    {:ok, Enum.reverse(set_up_tracks)}
+  defp setup_rtsp_connection_with_udp(_session, _port, _max_port, [], set_up_tracks, responses) do
+    {:ok, Enum.reverse(set_up_tracks), responses}
   end
 
-  defp setup_rtsp_connection_with_udp(_rtsp_session, max_port, max_port, _tracks, _set_up_tracks) do
+  defp setup_rtsp_connection_with_udp(_session, max_port, max_port, _tracks, _set_up, _responses) do
     # when current port is equal to max_port the range is already exceeded, because port + 1 is also required.
     {:error, :port_range_exceeded}
   end
 
-  defp setup_rtsp_connection_with_udp(rtsp_session, port, max_port, tracks, set_up_tracks) do
+  defp setup_rtsp_connection_with_udp(
+         rtsp_session,
+         port,
+         max_port,
+         tracks,
+         set_up_tracks,
+         responses
+       ) do
     if port_taken?(port) or port_taken?(port + 1) do
-      setup_rtsp_connection_with_udp(rtsp_session, port + 1, max_port, tracks, set_up_tracks)
+      setup_rtsp_connection_with_udp(
+        rtsp_session,
+        port + 1,
+        max_port,
+        tracks,
+        set_up_tracks,
+        responses
+      )
     else
       transport_header = [{"Transport", "RTP/AVP/UDP;unicast;client_port=#{port}-#{port + 1}"}]
       [track | rest_tracks] = tracks
 
       case RTSP.setup(rtsp_session, track.control_path, transport_header) do
-        {:ok, %RTSP.Response{status: status}} when status in 200..299 ->
+        {:ok, %RTSP.Response{status: status} = response} when status in 200..299 ->
           set_up_tracks = [%{track | transport: {:udp, port, port + 1}} | set_up_tracks]
 
           setup_rtsp_connection_with_udp(
@@ -273,7 +333,8 @@ defmodule Membrane.RTSP.Source.ConnectionManager do
             port + 2,
             max_port,
             rest_tracks,
-            set_up_tracks
+            set_up_tracks,
+            [response | responses]
           )
 
         other ->

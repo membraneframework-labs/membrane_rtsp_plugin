@@ -991,6 +991,40 @@ defmodule Membrane.RTSP.CameraQuirksTest do
 
       refute_received {:mock_camera, :request, "DESCRIBE", _request}
     end
+
+    test "is sent within the timeout that the server announces for the session" do
+      setup = fn request ->
+        MockCamera.response("RTSP/1.0 200 OK", [
+          "Session: 12345678 ; timeout=1",
+          "Transport: " <> request.headers["transport"]
+        ])
+      end
+
+      start_playing(MockCamera.script(@video_sdp, [], %{"SETUP" => setup}),
+        keep_alive_interval: Membrane.Time.seconds(15)
+      )
+
+      assert_receive {:mock_camera, :request, "GET_PARAMETER", _request}, 3_000
+    end
+
+    test "is sent within the timeout of the last SETUP reply when the replies differ" do
+      sdp = @video_sdp <> "m=audio 0 RTP/AVP 8\na=control:trackID=1\n"
+
+      setup = fn request ->
+        timeout = if request.url =~ "trackID=1", do: 1, else: 60
+
+        MockCamera.response("RTSP/1.0 200 OK", [
+          "Session: 12345678;timeout=#{timeout}",
+          "Transport: " <> request.headers["transport"]
+        ])
+      end
+
+      start_playing(MockCamera.script(sdp, [], %{"SETUP" => setup}),
+        keep_alive_interval: Membrane.Time.seconds(15)
+      )
+
+      assert_receive {:mock_camera, :request, "GET_PARAMETER", _request}, 3_000
+    end
   end
 
   describe "request sent by the server" do
