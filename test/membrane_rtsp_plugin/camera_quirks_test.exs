@@ -864,6 +864,68 @@ defmodule Membrane.RTSP.CameraQuirksTest do
     end
   end
 
+  describe "keep-alive" do
+    defp keep_alive_methods(count) do
+      Enum.map(1..count, fn _n ->
+        assert_receive {:mock_camera, :request, method, _request}
+                       when method in ["OPTIONS", "GET_PARAMETER"],
+                       2_000
+
+        method
+      end)
+    end
+
+    defp start_playing(script, source_options) do
+      {camera, port} = start_camera(script)
+      pipeline = CameraPipeline.start_supervised!(port, source_options)
+      assert_receive {:mock_camera, :request, "PLAY", _request}, 2_000
+      {camera, pipeline}
+    end
+
+    @fast [keep_alive_interval: Membrane.Time.milliseconds(50)]
+
+    test "falls back to OPTIONS when the server refuses the GET_PARAMETER it advertised" do
+      refuse = fn _request -> MockCamera.response("RTSP/1.0 551 Option not supported") end
+      script = MockCamera.script(@video_sdp, [], %{"GET_PARAMETER" => refuse})
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          {_camera, pipeline} = start_playing(script, @fast)
+
+          assert keep_alive_methods(4) == ["GET_PARAMETER", "OPTIONS", "OPTIONS", "OPTIONS"]
+          assert Process.alive?(pipeline)
+        end)
+
+      assert log =~ "answered with status 551"
+    end
+
+    test "that the server refuses for another reason stops the source" do
+      gone = fn _request -> MockCamera.response("RTSP/1.0 454 Session Not Found") end
+
+      {_camera, port} =
+        start_camera(MockCamera.script(@video_sdp, [], %{"GET_PARAMETER" => gone}))
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        {:ok, _supervisor, pipeline} =
+          Membrane.Testing.Pipeline.start(
+            module: CameraPipeline,
+            custom_args: %{port: port, source_options: @fast}
+          )
+
+        monitor = Process.monitor(pipeline)
+
+        assert_receive {:DOWN, ^monitor, :process, ^pipeline,
+                        {:membrane_child_crash, :source,
+                         {%RuntimeError{message: message}, _stack}}},
+                       5_000
+
+        assert message == "RTSP keep-alive failed: GET_PARAMETER was answered with status 454"
+      end)
+
+      refute_received {:mock_camera, :request, "OPTIONS", %{headers: %{"session" => _session}}}
+    end
+  end
+
   describe "request sent by the server" do
     test "between the RTP packets of an interleaved stream is answered and the stream goes on" do
       [first | rest] = h264_media(96)

@@ -109,6 +109,7 @@ defmodule Membrane.RTSP.Source do
             tracks: [ConnectionManager.track()],
             rtsp_session: Membrane.RTSP.t() | nil,
             keep_alive_timer: reference() | nil,
+            keep_alive_method: :get_parameter | :options,
             on_connection_closed: :raise_error | :send_eos,
             end_of_stream: boolean(),
             play_request_sent: boolean()
@@ -128,6 +129,7 @@ defmodule Membrane.RTSP.Source do
                   ssrc_to_track: %{},
                   rtsp_session: nil,
                   keep_alive_timer: nil,
+                  keep_alive_method: :get_parameter,
                   end_of_stream: false,
                   play_request_sent: false
                 ]

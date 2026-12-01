@@ -7,6 +7,8 @@ defmodule Membrane.RTSP.Source.ConnectionManager do
   alias Membrane.RTSP.Source.State
 
   @content_type_header [{"accept", "application/sdp"}]
+  # Method Not Allowed, Not Acceptable, Not Implemented, Option not supported
+  @not_implemented_statuses [405, 406, 501, 551]
 
   @type t() :: pid()
   @type media_types :: [:video | :audio | :application]
@@ -61,13 +63,35 @@ defmodule Membrane.RTSP.Source.ConnectionManager do
   end
 
   @spec keep_alive(State.t()) :: State.t()
-  def keep_alive(state) do
-    Membrane.Logger.debug("Send GET_PARAMETER to keep session alive")
+  def keep_alive(%{keep_alive_method: method} = state) do
+    Membrane.Logger.debug("Send #{keep_alive_request(method)} to keep session alive")
 
-    {:ok, %{status: 200}} = RTSP.get_parameter(state.rtsp_session)
+    result =
+      case method do
+        :get_parameter -> RTSP.get_parameter(state.rtsp_session)
+        :options -> RTSP.options(state.rtsp_session)
+      end
 
-    %{state | keep_alive_timer: start_keep_alive_timer(state)}
+    case result do
+      {:ok, %RTSP.Response{status: status}} when status in 200..299 ->
+        %{state | keep_alive_timer: start_keep_alive_timer(state)}
+
+      {:ok, %RTSP.Response{status: status}}
+      when method == :get_parameter and status in @not_implemented_statuses ->
+        Membrane.Logger.warning(
+          "GET_PARAMETER sent to keep the session alive was answered with status " <>
+            "#{status}, using OPTIONS from now on"
+        )
+
+        keep_alive(%{state | keep_alive_method: :options})
+
+      other ->
+        raise "RTSP keep-alive failed: #{describe_failure(keep_alive_request(method), other)}"
+    end
   end
+
+  defp keep_alive_request(:get_parameter), do: "GET_PARAMETER"
+  defp keep_alive_request(:options), do: "OPTIONS"
 
   @spec start_rtsp_connection(Membrane.UtilitySupervisor.t(), State.t()) ::
           connection_establishment_phase_return()
