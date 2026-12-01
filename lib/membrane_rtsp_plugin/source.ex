@@ -87,6 +87,14 @@ defmodule Membrane.RTSP.Source do
                 the default of RFC 2326, section 12.37.
                 """
               ],
+              user_agent: [
+                spec: binary() | nil,
+                default: nil,
+                description: """
+                Value of the `User-Agent` header sent with every request. When `nil`,
+                the default one of `Membrane.RTSP` is sent.
+                """
+              ],
               on_connection_closed: [
                 spec: :raise_error | :send_eos,
                 default: :raise_error,
@@ -116,6 +124,7 @@ defmodule Membrane.RTSP.Source do
             keep_alive_method: :get_parameter | :options,
             session_timeout: pos_integer(),
             on_connection_closed: :raise_error | :send_eos,
+            user_agent: binary() | nil,
             end_of_stream: boolean(),
             play_request_sent: boolean()
           }
@@ -133,6 +142,7 @@ defmodule Membrane.RTSP.Source do
                   tracks: [],
                   ssrc_to_track: %{},
                   rtsp_session: nil,
+                  user_agent: nil,
                   keep_alive_timer: nil,
                   keep_alive_method: :get_parameter,
                   session_timeout: 60,
