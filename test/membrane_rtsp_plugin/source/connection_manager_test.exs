@@ -50,6 +50,8 @@ defmodule Membrane.RTSP.Source.ConnectionManagerTest do
       do: RTSP.start(uri, options)
     )
 
+    expect(RTSP.options(^pid), do: {:ok, Response.new(200)})
+
     expect RTSP.describe(^pid, [{"accept", "application/sdp"}]) do
       {:ok, %Response{Response.new(200) | body: ExSDP.parse!(@sdp)}}
     end
@@ -68,6 +70,21 @@ defmodule Membrane.RTSP.Source.ConnectionManagerTest do
     assert [nil, nil, 30.0] == Enum.map(state.tracks, & &1.framerate)
   end
 
+  test "keep-alive is sent every 30 s at most when the server announces no session timeout",
+       %{state: state} do
+    pid = :c.pid(0, 1, 1)
+    expect(RTSP.play(^pid), do: {:ok, Response.new(200)})
+
+    state =
+      ConnectionManager.play(%{
+        state
+        | rtsp_session: pid,
+          keep_alive_interval: Membrane.Time.seconds(90)
+      })
+
+    assert_in_delta Process.read_timer(state.keep_alive_timer), 30_000, 1_000
+  end
+
   test "failed connection", %{state: state} do
     pid = :c.pid(0, 1, 1)
     {:ok, supervisor} = Supervisor.start_link([], strategy: :one_for_one)
@@ -81,6 +98,7 @@ defmodule Membrane.RTSP.Source.ConnectionManagerTest do
     expect(RTSP.start(@stream_uri, _options), do: {:error, :econnrefused})
     expect(RTSP.start(@stream_uri, _options), do: {:ok, pid})
 
+    expect(RTSP.options(^pid), do: {:ok, Response.new(200)})
     expect(RTSP.describe(^pid, [{"accept", "application/sdp"}]), do: {:ok, Response.new(404)})
 
     assert_raise RuntimeError,
@@ -88,7 +106,8 @@ defmodule Membrane.RTSP.Source.ConnectionManagerTest do
                  fn -> ConnectionManager.establish_connection(supervisor, state) end
 
     assert_raise RuntimeError,
-                 "RTSP connection failed, reason: :getting_rtsp_description_failed",
+                 "RTSP connection failed, reason: :getting_rtsp_description_failed " <>
+                   "(DESCRIBE was answered with status 404)",
                  fn -> ConnectionManager.establish_connection(supervisor, state) end
   end
 end
