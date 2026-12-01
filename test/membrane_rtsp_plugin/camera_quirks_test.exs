@@ -879,10 +879,36 @@ defmodule Membrane.RTSP.CameraQuirksTest do
       {camera, port} = start_camera(script)
       pipeline = CameraPipeline.start_supervised!(port, source_options)
       assert_receive {:mock_camera, :request, "PLAY", _request}, 2_000
+      assert_received {:mock_camera, :request, "OPTIONS", _request}
       {camera, pipeline}
     end
 
     @fast [keep_alive_interval: Membrane.Time.milliseconds(50)]
+
+    test "is GET_PARAMETER when the server lists it among its methods" do
+      start_playing(MockCamera.script(@video_sdp), @fast)
+
+      assert keep_alive_methods(2) == ["GET_PARAMETER", "GET_PARAMETER"]
+    end
+
+    test "is OPTIONS when the server does not list GET_PARAMETER among its methods" do
+      options = fn _request ->
+        MockCamera.response("RTSP/1.0 200 OK", ["public: DESCRIBE , SETUP,PLAY, TEARDOWN,options"])
+      end
+
+      {_camera, pipeline} =
+        start_playing(MockCamera.script(@video_sdp, [], %{"OPTIONS" => options}), @fast)
+
+      assert keep_alive_methods(3) == ["OPTIONS", "OPTIONS", "OPTIONS"]
+      assert Process.alive?(pipeline)
+    end
+
+    test "is OPTIONS when the server does not list its methods" do
+      options = fn _request -> MockCamera.response() end
+      start_playing(MockCamera.script(@video_sdp, [], %{"OPTIONS" => options}), @fast)
+
+      assert keep_alive_methods(2) == ["OPTIONS", "OPTIONS"]
+    end
 
     test "falls back to OPTIONS when the server refuses the GET_PARAMETER it advertised" do
       refuse = fn _request -> MockCamera.response("RTSP/1.0 551 Option not supported") end
@@ -923,6 +949,47 @@ defmodule Membrane.RTSP.CameraQuirksTest do
       end)
 
       refute_received {:mock_camera, :request, "OPTIONS", %{headers: %{"session" => _session}}}
+    end
+
+    test "works when the server refuses the OPTIONS request sent while connecting" do
+      refused = fn _request -> MockCamera.response("RTSP/1.0 405 Method Not Allowed") end
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          {_camera, pipeline} =
+            start_playing(MockCamera.script(@video_sdp, [], %{"OPTIONS" => refused}), @fast)
+
+          assert keep_alive_methods(2) == ["GET_PARAMETER", "GET_PARAMETER"]
+          assert Process.alive?(pipeline)
+        end)
+
+      assert log =~ "OPTIONS was answered with status 405"
+    end
+
+    test "is not reached with a server that does not answer OPTIONS: the connection fails" do
+      script = MockCamera.script(@video_sdp, [], %{"OPTIONS" => fn _request -> "" end})
+      {_camera, port} = start_camera(script)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        {:ok, _supervisor, pipeline} =
+          Membrane.Testing.Pipeline.start(
+            module: CameraPipeline,
+            custom_args: %{port: port, source_options: [timeout: Membrane.Time.milliseconds(300)]}
+          )
+
+        monitor = Process.monitor(pipeline)
+
+        assert_receive {:DOWN, ^monitor, :process, ^pipeline,
+                        {:membrane_child_crash, :source,
+                         {%RuntimeError{message: message}, _stack}}},
+                       5_000
+
+        assert message ==
+                 "RTSP connection failed, reason: :getting_rtsp_options_failed " <>
+                   "(OPTIONS failed with :timeout)"
+      end)
+
+      refute_received {:mock_camera, :request, "DESCRIBE", _request}
     end
   end
 

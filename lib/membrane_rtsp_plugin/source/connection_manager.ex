@@ -39,6 +39,7 @@ defmodule Membrane.RTSP.Source.ConnectionManager do
   def establish_connection(utility_supervisor, state) do
     state =
       with {:ok, state} <- start_rtsp_connection(utility_supervisor, state),
+           {:ok, state} <- choose_keep_alive_method(state),
            {:ok, state} <- get_rtsp_description(state),
            {:ok, state} <- setup_rtsp_connection(state) do
         state
@@ -92,6 +93,51 @@ defmodule Membrane.RTSP.Source.ConnectionManager do
 
   defp keep_alive_request(:get_parameter), do: "GET_PARAMETER"
   defp keep_alive_request(:options), do: "OPTIONS"
+
+  @spec choose_keep_alive_method(State.t()) :: connection_establishment_phase_return()
+  defp choose_keep_alive_method(state) do
+    case RTSP.options(state.rtsp_session) do
+      {:ok, %RTSP.Response{status: status} = response} when status in 200..299 ->
+        {:ok, %{state | keep_alive_method: keep_alive_method(response)}}
+
+      {:ok, %RTSP.Response{}} = refused ->
+        Membrane.Logger.warning(
+          "#{describe_failure("OPTIONS", refused)}, carrying on without knowing the " <>
+            "methods of the server"
+        )
+
+        {:ok, state}
+
+      # going on could let a late answer be taken for the one to the next request
+      {:error, _reason} = failed ->
+        {:error, {:getting_rtsp_options_failed, describe_failure("OPTIONS", failed)}, state}
+    end
+  end
+
+  @spec keep_alive_method(RTSP.Response.t()) :: :get_parameter | :options
+  defp keep_alive_method(options_response) do
+    public =
+      case RTSP.Response.get_header(options_response, "Public") do
+        {:ok, public} -> public
+        {:error, :no_such_header} -> ""
+      end
+
+    methods =
+      public
+      |> String.split(",")
+      |> Enum.map(fn method -> method |> String.trim() |> String.upcase() end)
+
+    if "GET_PARAMETER" in methods do
+      :get_parameter
+    else
+      Membrane.Logger.debug(
+        "The server does not list GET_PARAMETER among its methods (Public: " <>
+          "#{inspect(public)}), the session will be kept alive with OPTIONS"
+      )
+
+      :options
+    end
+  end
 
   @spec start_rtsp_connection(Membrane.UtilitySupervisor.t(), State.t()) ::
           connection_establishment_phase_return()
